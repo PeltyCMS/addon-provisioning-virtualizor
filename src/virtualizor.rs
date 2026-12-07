@@ -30,6 +30,57 @@ fn num_id(svc: &ServiceCtx) -> ProvisionResult<&str> {
     }
 }
 
+fn panel_base(server: &ServerConn) -> &str {
+    let raw = server
+        .config
+        .get("enduser_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(server.base_url.as_str());
+    raw.trim_end_matches('/')
+}
+
+fn login_url_from_response(server: &ServerConn, svc: &ServiceCtx, r: &Value) -> Option<String> {
+    for key in ["url", "redirect", "sso_url", "login_url"] {
+        if let Some(u) = r.get(key).and_then(Value::as_str).map(str::trim) {
+            if u.starts_with("https://") || u.starts_with("http://") {
+                return Some(u.to_string());
+            }
+        }
+    }
+    if let Some(u) = r.as_str().map(str::trim) {
+        if u.starts_with("https://") || u.starts_with("http://") {
+            return Some(u.to_string());
+        }
+    }
+    let token_key = r
+        .get("token_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let sid = r
+        .get("sid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let id = num_id(svc).ok()?;
+    Some(format!(
+        "{}/{}/?as={}&svs={}",
+        panel_base(server),
+        token_key,
+        sid,
+        id
+    ))
+}
+
+async fn one_time_login_url(server: &ServerConn, svc: &ServiceCtx) -> ProvisionResult<String> {
+    let id = num_id(svc)?;
+    let r = vz(server, "sso", &[("svs", id)], &[]).await?;
+    login_url_from_response(server, svc, &r)
+        .ok_or_else(|| ProvisionError::Transient("Virtualizor returned no SSO login URL".into()))
+}
+
 #[derive(Default)]
 pub struct Virtualizor;
 
@@ -78,7 +129,7 @@ impl ProvisioningModule for Virtualizor {
         ModuleInfo {
             id: "virtualizor",
             name: "Virtualizor",
-            server_fields: vec![],
+            server_fields: vec![fld!("enduser_url", "text", false)],
             product_fields: vec![
                 fld!("virt", "text", true, "kvm"),
                 fld!("osid", "number", true),
@@ -102,6 +153,7 @@ impl ProvisioningModule for Virtualizor {
             "poweroff",
             "change_password",
             "console",
+            "login",
         ]
     }
 
@@ -276,8 +328,89 @@ impl ProvisioningModule for Virtualizor {
                         json!({ "url": r.pointer("/info/novnc_url").or_else(|| r.get("novnc")), "password": r.pointer("/info/password") }),
                     )
                 }
+                "login" => {
+                    let url = one_time_login_url(server, svc).await?;
+                    Ok(json!({ "url": url }))
+                }
                 _ => Err(ProvisionError::Config(format!("unknown action {action}"))),
             }
         })
+    }
+
+    fn sso_url<'a>(
+        &'a self,
+        server: &'a ServerConn,
+        svc: &'a ServiceCtx,
+        token: &'a str,
+    ) -> BoxFuture<'a, ProvisionResult<Option<String>>> {
+        Box::pin(async move {
+            if let Some(u) = pelty_provisioning::sso::template_url(server, svc, token) {
+                return Ok(Some(u));
+            }
+            Ok(Some(one_time_login_url(server, svc).await?))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn svc_id(id: &str) -> ServiceCtx {
+        ServiceCtx {
+            service_id: "s".into(),
+            customer_email: "a@b.c".into(),
+            customer_first_name: String::new(),
+            customer_last_name: String::new(),
+            product_config: json!({}),
+            custom_fields: json!({}),
+            remote_id: Some(id.into()),
+            module_data: json!({}),
+            suspend_reason: String::new(),
+        }
+    }
+
+    #[test]
+    fn builds_sso_url_from_token_fields() {
+        let server = ServerConn {
+            base_url: "https://vz.admin:4085/".into(),
+            api_key: "k:p".into(),
+            config: json!({}),
+        };
+        let svc = svc_id("88");
+        assert_eq!(
+            login_url_from_response(
+                &server,
+                &svc,
+                &json!({"token_key": "tokABC", "sid": "sidXYZ"})
+            )
+            .as_deref(),
+            Some("https://vz.admin:4085/tokABC/?as=sidXYZ&svs=88")
+        );
+        let enduser = ServerConn {
+            base_url: "https://vz.admin:4085/".into(),
+            api_key: "k:p".into(),
+            config: json!({ "enduser_url": "https://vz.panel:4083/" }),
+        };
+        assert_eq!(
+            login_url_from_response(
+                &enduser,
+                &svc,
+                &json!({"token_key": "tokABC", "sid": "sidXYZ"})
+            )
+            .as_deref(),
+            Some("https://vz.panel:4083/tokABC/?as=sidXYZ&svs=88")
+        );
+        assert_eq!(
+            login_url_from_response(
+                &server,
+                &svc,
+                &json!({ "url": "https://vz.panel:4083/ready/?as=1&svs=88" })
+            )
+            .as_deref(),
+            Some("https://vz.panel:4083/ready/?as=1&svs=88")
+        );
+        assert!(login_url_from_response(&server, &svc, &json!({"token_key": "x"})).is_none());
     }
 }
